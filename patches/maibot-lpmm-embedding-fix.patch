@@ -1,3 +1,93 @@
+diff --git a/bot.py b/bot.py
+index 68c6e110..72604d8d 100644
+--- a/bot.py
++++ b/bot.py
+@@ -5,6 +5,7 @@ import time
+ import platform
+ import traceback
+ import shutil
++import socket
+ from dotenv import load_dotenv
+ from pathlib import Path
+ from rich.traceback import install
+@@ -197,11 +198,64 @@ def check_eula():
+         _save_confirmations(eula_updated, privacy_updated, eula_hash, privacy_hash)
+ 
+ 
++def _port_in_use(host: str, port: int) -> bool:
++    """端口是否已被占用：能连上（有人在监听）或绑定失败，都视为占用"""
++    probe_host = "127.0.0.1" if host in ("", "0.0.0.0") else ("::1" if host == "::" else host)
++    try:
++        with socket.create_connection((probe_host, port), timeout=0.5):
++            return True
++    except OSError:
++        pass
++    try:
++        family = socket.getaddrinfo(host or "0.0.0.0", port, type=socket.SOCK_STREAM)[0][0]
++        with socket.socket(family, socket.SOCK_STREAM) as s:
++            s.bind((host or "0.0.0.0", port))
++    except OSError:
++        return True
++    return False
++
++
++def _describe_port_owner(port: int) -> str:
++    """尽量找出占用端口的进程（psutil 可选，不可用时返回空串）"""
++    try:
++        import psutil
++
++        for conn in psutil.net_connections(kind="tcp"):
++            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN and conn.pid:
++                proc = psutil.Process(conn.pid)
++                cmdline = " ".join(proc.cmdline()) or proc.name()
++                return f"PID {conn.pid}: {cmdline}"
++    except Exception:
++        pass
++    return ""
++
++
++def check_ports() -> None:
++    """启动前检查麦麦需要的端口；被占用时给出明确提示并退出（避免 uvicorn 绑定失败后静默退出）"""
++    ports = [(os.getenv("HOST", "127.0.0.1"), int(os.getenv("PORT", "8000")), "麦麦主服务（Adapter 连接用，.env 中的 PORT）")]
++    if os.getenv("WEBUI_ENABLED", "false").lower() == "true":
++        ports.append((os.getenv("WEBUI_HOST", "0.0.0.0"), int(os.getenv("WEBUI_PORT", "8001")), "WebUI（.env 中的 WEBUI_PORT）"))
++
++    busy = [(host, port, desc) for host, port, desc in ports if _port_in_use(host, port)]
++    if not busy:
++        return
++
++    for host, port, desc in busy:
++        owner = _describe_port_owner(port)
++        logger.critical(f"端口 {port} 已被占用：{desc}" + (f"\n    占用者 {owner}" if owner else ""))
++    logger.critical("很可能已经有一个麦麦在运行了。请先关闭已在运行的麦麦（或占用端口的程序），再重新启动。")
++    logger.critical("如果确实要同时运行多个麦麦，请在 .env 中给这个实例改用其他 PORT / WEBUI_PORT。")
++    raise SystemExit(1)
++
++
+ def raw_main():
+     # 利用 TZ 环境变量设定程序工作的时区
+     if platform.system().lower() != "windows":
+         time.tzset()  # type: ignore
+ 
++    # 端口占用检查（放在最前面，避免重复启动时初始化一半才静默退出）
++    check_ports()
++
+     check_eula()
+     logger.info("检查EULA和隐私条款完成")
+ 
+@@ -244,6 +298,12 @@ if __name__ == "__main__":
+                     logger.error(f"优雅关闭时发生错误: {ge}")
+         # 新增：检测外部请求关闭
+ 
++    except SystemExit as e:
++        # 端口检查失败、或 uvicorn 绑定端口失败时会 sys.exit(1)；保留非零返回码，
++        # 否则下面的 os._exit(exit_code) 会以 0 退出，启动器无法判断失败
++        exit_code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
++        if exit_code:
++            logger.error(f"主程序异常退出（返回码 {exit_code}）。如果上方没有其他报错，请检查端口是否被占用。")
+     except Exception as e:
+         logger.error(f"主程序发生异常: {str(e)} {str(traceback.format_exc())}")
+         exit_code = 1  # 标记发生错误
 diff --git a/src/chat/knowledge/embedding_store.py b/src/chat/knowledge/embedding_store.py
 index 768373cf..04c400cf 100644
 --- a/src/chat/knowledge/embedding_store.py
