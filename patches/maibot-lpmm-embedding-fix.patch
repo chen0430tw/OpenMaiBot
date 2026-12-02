@@ -1,0 +1,69 @@
+diff --git a/src/chat/knowledge/embedding_store.py b/src/chat/knowledge/embedding_store.py
+index 768373cf..8a17d27a 100644
+--- a/src/chat/knowledge/embedding_store.py
++++ b/src/chat/knowledge/embedding_store.py
+@@ -3,6 +3,7 @@ import json
+ import os
+ import math
+ import asyncio
++import time
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from typing import Dict, List, Tuple
+ 
+@@ -37,6 +38,7 @@ MIN_CHUNK_SIZE = 1  # 最小分块大小
+ MAX_CHUNK_SIZE = 50  # 最大分块大小
+ MIN_WORKERS = 1  # 最小线程数
+ MAX_WORKERS = 20  # 最大线程数
++EMBEDDING_MAX_ATTEMPTS = 3  # 单条嵌入请求的最大尝试次数（含首次）
+ 
+ ROOT_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+ EMBEDDING_DATA_DIR = os.path.join(ROOT_PATH, "data", "embedding")
+@@ -198,13 +200,26 @@ class EmbeddingStore:
+ 
+                 for i, s in enumerate(chunk_strs):
+                     try:
+-                        # 在线程中创建独立的事件循环
+-                        loop = asyncio.new_event_loop()
+-                        asyncio.set_event_loop(loop)
+-                        try:
+-                            embedding = loop.run_until_complete(llm.get_embedding(s))
+-                        finally:
+-                            loop.close()
++                        # 偶发的网络抖动/限流会让单条请求失败，失败的实体会在建 KG 时被丢弃，
++                        # 因此对单条请求做有限次重试（指数退避）
++                        embedding = None
++                        for attempt in range(EMBEDDING_MAX_ATTEMPTS):
++                            # 在线程中创建独立的事件循环
++                            loop = asyncio.new_event_loop()
++                            asyncio.set_event_loop(loop)
++                            try:
++                                embedding = loop.run_until_complete(llm.get_embedding(s))
++                            except Exception as e:
++                                embedding = None
++                                if attempt == EMBEDDING_MAX_ATTEMPTS - 1:
++                                    raise
++                                logger.warning(f"获取嵌入失败，第{attempt + 1}次重试: {s[:30]}, 错误: {e}")
++                            finally:
++                                loop.close()
++                            if embedding and len(embedding) > 0 and embedding[0]:
++                                break
++                            if attempt < EMBEDDING_MAX_ATTEMPTS - 1:
++                                time.sleep(2**attempt)
+ 
+                         if embedding and len(embedding) > 0:
+                             chunk_results.append((start_idx + i, s, embedding[0]))  # embedding[0] 是实际的向量
+diff --git a/src/llm_models/utils_model.py b/src/llm_models/utils_model.py
+index 1ed74e03..44acc825 100644
+--- a/src/llm_models/utils_model.py
++++ b/src/llm_models/utils_model.py
+@@ -263,7 +263,9 @@ class LLMRequest:
+         )
+         model_info = model_config.get_model_info(least_used_model_name)
+         api_provider = model_config.get_provider(model_info.api_provider)
+-        force_new_client = self.request_type == "embedding"
++        # embedding 与 LPMM 脚本(lpmm.*)会在每次调用时用 asyncio.run 新建并关闭事件循环，
++        # 复用缓存客户端会拿到绑定在已关闭循环上的连接池，触发 "Event loop is closed"
++        force_new_client = self.request_type == "embedding" or self.request_type.startswith("lpmm")
+         client = client_registry.get_client_class_instance(api_provider, force_new=force_new_client)
+         logger.debug(f"选择请求模型: {model_info.name}")
+         total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
