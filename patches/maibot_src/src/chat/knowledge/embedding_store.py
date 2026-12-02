@@ -297,17 +297,22 @@ class EmbeddingStore:
         # 构建测试向量字典
         test_vectors = {}
         for idx, (s, embedding) in enumerate(embedding_results):
-            if embedding:
-                test_vectors[str(idx)] = embedding
-            else:
+            if not embedding:
                 logger.error(f"获取测试字符串嵌入失败: {s}")
                 # 使用原始单线程方法作为后备
-                test_vectors[str(idx)] = self._get_embedding(s)
+                embedding = self._get_embedding(s)
+            if not embedding:
+                # 不能把空向量写进测试文件：否则之后每次一致性校验的相似度都是 0，
+                # 且因为文件"完整"而永远不会被重新生成
+                logger.error("测试字符串嵌入仍然失败，不保存测试文件。请检查嵌入模型配置与 API Key 后重试。")
+                return False
+            test_vectors[str(idx)] = embedding
 
         with open(self.get_test_file_path(), "w", encoding="utf-8") as f:
             json.dump(test_vectors, f, ensure_ascii=False, indent=2)
 
         logger.info("测试字符串嵌入向量保存完成")
+        return True
 
     def load_embedding_test_vectors(self):
         """加载本地保存的测试字符串嵌入"""
@@ -322,15 +327,13 @@ class EmbeddingStore:
         local_vectors = self.load_embedding_test_vectors()
         if local_vectors is None:
             logger.warning("未检测到本地嵌入模型测试文件，将保存当前模型的测试嵌入。")
-            self.save_embedding_test_vectors()
-            return True
+            return self.save_embedding_test_vectors()
 
-        # 检查本地向量完整性
+        # 检查本地向量完整性（空向量视同缺失：通常是当初保存时嵌入请求失败，例如 API Key 无效）
         for idx in range(len(EMBEDDING_TEST_STRINGS)):
-            if local_vectors.get(str(idx)) is None:
-                logger.warning("本地嵌入模型测试文件缺失部分测试字符串，将重新保存。")
-                self.save_embedding_test_vectors()
-                return True
+            if not local_vectors.get(str(idx)):
+                logger.warning("本地嵌入模型测试文件缺失或含有空的测试向量，将重新保存。")
+                return self.save_embedding_test_vectors()
 
         logger.info("开始检验嵌入模型一致性...")
 
