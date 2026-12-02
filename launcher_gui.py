@@ -85,6 +85,57 @@ def port_open(port: int, host: str = "127.0.0.1") -> bool:
         return False
 
 
+def port_owner(port: int):
+    """返回监听该端口的进程（psutil.Process），找不到或 psutil 不可用时返回 None"""
+    try:
+        import psutil
+
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN and conn.pid:
+                return psutil.Process(conn.pid)
+    except Exception:
+        pass
+    return None
+
+
+def describe(proc) -> str:
+    try:
+        cmd = " ".join(proc.cmdline()) or proc.name()
+    except Exception:
+        cmd = "?"
+    return f"PID {proc.pid}: {cmd[:160]}"
+
+
+def belongs_to_onekey(proc) -> bool:
+    """进程是否属于本一键包（按可执行文件/工作目录/命令行路径判断，不按进程名，
+    避免误关用户自己的 QQ.exe）"""
+    root = str(ROOT).lower()
+    try:
+        candidates = [proc.exe(), proc.cwd(), " ".join(proc.cmdline())]
+    except Exception:
+        return False
+    return any(root in (c or "").lower() for c in candidates)
+
+
+def kill_onekey_tree(proc) -> list[str]:
+    """结束进程树；若祖先是本包的 NapCatWinBootMain，连同它一起结束。返回被结束的描述"""
+    target = proc
+    try:
+        for parent in proc.parents():
+            if parent.name().lower().startswith("napcatwinbootmain") and belongs_to_onekey(parent):
+                target = parent
+    except Exception:
+        pass
+    killed = [describe(target)]
+    subprocess.run(
+        ["taskkill", "/PID", str(target.pid), "/T", "/F"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    return killed
+
+
 def decode(raw: bytes) -> str:
     try:
         return raw.decode("utf-8")
@@ -114,6 +165,7 @@ class Service:
         self.proc: subprocess.Popen | None = None
         self.exit_code: int | None = None
         self.started_at: float | None = None
+        self.pending = False  # 正在清理占用端口的旧进程，随后会启动
 
     def command(self) -> list[str]:
         raise NotImplementedError
@@ -231,7 +283,12 @@ class App:
         self._log("all", "控制台已就绪。点「全部启动」按 Adapter → 麦麦 → NapCat 的顺序启动。")
         for svc in self.services.values():
             if port_open(svc.port):
-                self._log(svc.key, f"⚠ 端口 {svc.port} 已被占用：可能已有一个 {svc.title} 在别处运行，请先关掉它。")
+                owner = port_owner(svc.port)
+                if owner is not None and belongs_to_onekey(owner):
+                    self._log(svc.key, f"⚠ 端口 {svc.port} 被残留的 {svc.title} 占用（{describe(owner)}），启动时会自动关闭它。")
+                else:
+                    who = describe(owner) if owner is not None else "未知进程"
+                    self._log(svc.key, f"⚠ 端口 {svc.port} 被其他程序占用（{who}），启动时会先询问是否关闭。")
         self.root.after(100, self._drain)
         self.root.after(1000, self._refresh_status)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -351,6 +408,51 @@ class App:
 
     # ------------------------------------------------ 操作
     def start(self, key: str):
+        svc = self.services[key]
+        if svc.running or svc.pending:
+            return
+        if port_open(svc.port):
+            owner = port_owner(svc.port)
+            if owner is None:
+                self._log(key, f"✖ 端口 {svc.port} 已被占用，但找不到占用的进程，无法自动关闭。请手动处理后再启动。")
+                return
+            if belongs_to_onekey(owner):
+                self._log(key, f"⚠ 端口 {svc.port} 被本一键包的残留进程占用，自动关闭：{describe(owner)}")
+            elif not messagebox.askyesno(
+                "麦麦控制台",
+                f"端口 {svc.port} 被其他程序占用：\n\n{describe(owner)}\n\n"
+                f"它不属于本一键包。要关闭它并启动 {svc.title} 吗？",
+                icon="warning",
+            ):
+                self._log(key, f"✖ 端口 {svc.port} 被占用（{describe(owner)}），已取消启动。")
+                return
+            else:
+                self._log(key, f"⚠ 按你的确认关闭占用端口 {svc.port} 的程序：{describe(owner)}")
+            svc.pending = True
+            self._refresh_status(reschedule=False)
+            threading.Thread(target=self._free_port_then_start, args=(key, owner), daemon=True).start()
+            return
+        self._do_start(key)
+
+    def _free_port_then_start(self, key: str, owner):
+        svc = self.services[key]
+        try:
+            for desc in kill_onekey_tree(owner):
+                self.queue.put((key, f"⏹ 已结束 {desc}"))
+            for _ in range(40):  # 最多等 10 秒让端口释放
+                if not port_open(svc.port):
+                    break
+                time.sleep(0.25)
+            else:
+                self.queue.put((key, f"✖ 端口 {svc.port} 仍被占用，放弃启动。"))
+                return
+            time.sleep(0.5)
+            self.root.after(0, lambda: self._do_start(key))
+        finally:
+            # _do_start 在主线程执行；先让它把进程拉起再清除 pending，避免「全部启动」误判
+            self.root.after(0, lambda: setattr(svc, "pending", False))
+
+    def _do_start(self, key: str):
         err = self.services[key].start(self.queue)
         if err:
             self._log(key, f"✖ {err}")
@@ -381,12 +483,17 @@ class App:
             for key, wait_port in [("adapter", 8095), ("maibot", 8000), ("napcat", None)]:
                 if self.services[key].running:
                     continue
+                svc = self.services[key]
                 self.root.after(0, lambda k=key: self.start(k))
-                if wait_port:  # 等端口就绪再启动下一个，最多 60 秒
+                if wait_port:  # 等「我们自己启动的进程」端口就绪再启动下一个，最多 60 秒
+                    time.sleep(0.5)
                     for _ in range(120):
-                        time.sleep(0.5)
-                        if port_open(wait_port) or not self.services[key].running:
+                        if svc.pending:  # 正在清理占用端口的旧进程，此时端口开着也不算就绪
+                            time.sleep(0.5)
+                            continue
+                        if not svc.running or port_open(wait_port):
                             break
+                        time.sleep(0.5)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -456,7 +563,9 @@ class App:
         for key, svc in self.services.items():
             r = self.rows[key]
             ready = port_open(svc.port) if svc.running else False
-            if svc.running:
+            if svc.pending:
+                color, text, detail = YELLOW, "正在关闭旧进程…", f"{svc.port_label} 被占用，清理后自动启动"
+            elif svc.running:
                 up = int(time.time() - (svc.started_at or time.time()))
                 color, text = (GREEN, "运行中") if ready else (YELLOW, "启动中…")
                 detail = f"PID {svc.proc.pid} · {svc.port_label}{' ✓' if ready else ''} · 已运行 {up // 60}分{up % 60}秒"
@@ -468,7 +577,7 @@ class App:
             r["dot"].itemconfigure(r["oval"], fill=color)
             r["status"].configure(text=text)
             r["detail"].configure(text=detail)
-            r["start"].state(["disabled"] if svc.running else ["!disabled"])
+            r["start"].state(["disabled"] if (svc.running or svc.pending) else ["!disabled"])
             r["stop"].state(["!disabled"] if svc.running else ["disabled"])
         if reschedule:
             self.root.after(1000, self._refresh_status)
