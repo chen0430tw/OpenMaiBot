@@ -88,8 +88,108 @@ index 68c6e110..72604d8d 100644
      except Exception as e:
          logger.error(f"主程序发生异常: {str(e)} {str(traceback.format_exc())}")
          exit_code = 1  # 标记发生错误
+diff --git a/scripts/import_openie.py b/scripts/import_openie.py
+index f9405f59..49ad2906 100644
+--- a/scripts/import_openie.py
++++ b/scripts/import_openie.py
+@@ -15,6 +15,7 @@ from src.chat.knowledge.open_ie import OpenIE
+ from src.chat.knowledge.kg_manager import KGManager
+ from src.common.logger import get_logger
+ from src.chat.knowledge.utils.hash import get_sha256
++from lpmm_runtime_guard import apply_long_task_guard
+ 
+ 
+ # 添加项目根目录到 sys.path
+@@ -126,8 +127,7 @@ def handle_import_openie(openie_data: OpenIE, embed_manager: EmbeddingManager, k
+         # 新增：提示用户是否删除非法文段继续导入
+         # 将print移到所有logger.error之后，确保不会被冲掉
+         logger.info(f"\n检测到非法文段，共{len(missing_idxs)}条。")
+-        logger.info("\n是否删除所有非法文段后继续导入？(y/n): ", end="")
+-        user_choice = input().strip().lower()
++        user_choice = input("\n是否删除所有非法文段后继续导入？(y/n): ").strip().lower()
+         if user_choice != "y":
+             logger.info("用户选择不删除非法文段，程序终止。")
+             sys.exit(1)
+@@ -190,6 +190,7 @@ async def main_async():  # sourcery skip: dict-comprehension
+         sys.exit(1)
+     print("\n" + "=" * 40 + "\n")
+     ensure_openie_dir()  # 确保OpenIE目录存在
++    apply_long_task_guard(logger)  # 防止熄屏/睡眠/点击窗口导致暂停，降低优先级避免整机卡顿
+     logger.info("----开始导入openie数据----\n")
+ 
+     logger.info("创建LLM客户端")
+diff --git a/scripts/info_extraction.py b/scripts/info_extraction.py
+index 9ef8c098..88779b71 100644
+--- a/scripts/info_extraction.py
++++ b/scripts/info_extraction.py
+@@ -26,6 +26,7 @@ from rich.progress import (
+     TextColumn,
+ )
+ from raw_data_preprocessor import RAW_DATA_PATH, load_raw_data
++from lpmm_runtime_guard import apply_long_task_guard
+ from src.config.config import global_config, model_config
+ from src.llm_models.utils_model import LLMRequest
+ 
+@@ -104,8 +105,8 @@ def process_single_text(pg_hash, raw_data):
+             # 如果保存失败，确保不会留下损坏的文件
+             if os.path.exists(temp_file_path):
+                 os.remove(temp_file_path)
+-            sys.exit(0)
+-            return None, pg_hash
++            # 原来这里在工作线程里 sys.exit(0)：只结束了这个线程，已经花钱提取的结果却被丢掉。
++            # 现在照常返回结果，只是这一段没有断点缓存。
+     return doc_item, None
+ 
+ 
+@@ -132,7 +133,7 @@ def main():  # sourcery skip: comprehension-to-generator, extract-method
+         print("操作已取消")
+         sys.exit(1)
+     print("\n" + "=" * 40 + "\n")
+-    ensure_dirs()  # 确保目录存在
++    apply_long_task_guard(logger)  # 防止熄屏/睡眠/点击窗口导致暂停，降低优先级避免整机卡顿
+     logger.info("--------进行信息提取--------\n")
+ 
+     # 加载原始数据
+@@ -177,7 +178,9 @@ def main():  # sourcery skip: comprehension-to-generator, extract-method
+                     elif doc_item:
+                         with open_ie_doc_lock:
+                             open_ie_doc.append(doc_item)
+-                        logger.info('已处理"%s"', doc_item.get("passage", ""))
++                        # 只打印开头：整段打印会刷屏，拖慢控制台和进度条
++                        passage = doc_item.get("passage", "").replace("\n", " ")
++                        logger.info(f'已处理"{passage[:40]}{"..." if len(passage) > 40 else ""}"')
+                     progress.update(task, advance=1)
+             except KeyboardInterrupt:
+                 logger.info("\n接收到中断信号，正在优雅地关闭程序...")
+diff --git a/scripts/raw_data_preprocessor.py b/scripts/raw_data_preprocessor.py
+index b5762198..01b862c6 100644
+--- a/scripts/raw_data_preprocessor.py
++++ b/scripts/raw_data_preprocessor.py
+@@ -59,16 +59,19 @@ def load_raw_data() -> tuple[list[str], list[str]]:
+         - raw_data: 原始数据列表
+         - sha256_list: 原始数据的SHA256集合
+     """
+-    raw_data = _process_multi_files()
++    all_paragraphs = _process_multi_files()
++    raw_data = []
+     sha256_list = []
+     sha256_set = set()
+-    for item in raw_data:
++    # 注意：原实现边遍历边往同一个列表 append，导致返回的文本列表比 hash 列表多出一倍、
++    # 且有重复段落时 hash 与文本错位。这里改为写入新列表，二者一一对应。
++    for item in all_paragraphs:
+         if not isinstance(item, str):
+             logger.warning(f"数据类型错误：{item}")
+             continue
+         pg_hash = get_sha256(item)
+         if pg_hash in sha256_set:
+-            logger.warning(f"重复数据：{item}")
++            logger.warning(f"重复数据：{item[:50]}")
+             continue
+         sha256_set.add(pg_hash)
+         sha256_list.append(pg_hash)
 diff --git a/src/chat/knowledge/embedding_store.py b/src/chat/knowledge/embedding_store.py
-index 768373cf..04c400cf 100644
+index 768373cf..a3dcc9c7 100644
 --- a/src/chat/knowledge/embedding_store.py
 +++ b/src/chat/knowledge/embedding_store.py
 @@ -3,6 +3,7 @@ import json
@@ -190,6 +290,328 @@ index 768373cf..04c400cf 100644
  
          logger.info("开始检验嵌入模型一致性...")
  
+@@ -447,23 +465,11 @@ class EmbeddingStore:
+         logger.info("正在加载嵌入库...")
+         logger.debug(f"正在从文件{self.embedding_file_path}中加载{self.namespace}嵌入库")
+         data_frame = pd.read_parquet(self.embedding_file_path, engine="pyarrow")
+-        total = len(data_frame)
+-        with Progress(
+-            SpinnerColumn(),
+-            TextColumn("[progress.description]{task.description}"),
+-            BarColumn(),
+-            TaskProgressColumn(),
+-            MofNCompleteColumn(),
+-            "•",
+-            TimeElapsedColumn(),
+-            "<",
+-            TimeRemainingColumn(),
+-            transient=False,
+-        ) as progress:
+-            task = progress.add_task("加载嵌入库", total=total)
+-            for _, row in data_frame.iterrows():
+-                self.store[row["hash"]] = EmbeddingStoreItem(row["hash"], row["embedding"], row["str"])
+-                progress.update(task, advance=1)
++        # 直接按列遍历，比 iterrows + 每行刷新进度条快一个数量级
++        for item_hash, embedding, content in zip(
++            data_frame["hash"].tolist(), data_frame["embedding"].tolist(), data_frame["str"].tolist(), strict=True
++        ):
++            self.store[item_hash] = EmbeddingStoreItem(item_hash, embedding, content)
+         logger.info(f"{self.namespace}嵌入库加载成功")
+ 
+         try:
+@@ -519,21 +525,28 @@ class EmbeddingStore:
+             logger.warning("idx2hash尚未构建,返回None")
+             return []
+ 
+-        # L2归一化
+-        faiss.normalize_L2(np.array([query], dtype=np.float32))
+-        # 搜索
+-        distances, indices = self.faiss_index.search(np.array([query]), k)
+-        # 整理结果
+-        indices = list(indices.flatten())
+-        distances = list(distances.flatten())
+-        result = [
+-            (self.idx2hash[str(int(idx))], float(sim))
+-            for (idx, sim) in zip(indices, distances, strict=False)
+-            if idx in range(len(self.idx2hash))
++        return self.search_top_k_batch([query], k)[0]
++
++    def search_top_k_batch(self, queries: List[List[float]], k: int) -> List[List[Tuple[str, float]]]:
++        """批量搜索，每个查询返回最相似的k个项（余弦相似度），比逐条调用 search_top_k 快得多"""
++        if self.faiss_index is None or self.idx2hash is None or not queries:
++            return [[] for _ in queries]
++
++        query_array = np.array(queries, dtype=np.float32)
++        # L2归一化（原地修改 query_array，搜索时必须用同一个数组，否则相似度不是余弦值）
++        faiss.normalize_L2(query_array)
++        distances, indices = self.faiss_index.search(query_array, k)
++
++        n = len(self.idx2hash)
++        return [
++            [
++                (self.idx2hash[str(int(idx))], float(sim))
++                for idx, sim in zip(row_idx, row_sim, strict=False)
++                if 0 <= idx < n
++            ]
++            for row_idx, row_sim in zip(indices, distances, strict=False)
+         ]
+ 
+-        return result
+-
+ 
+ class EmbeddingManager:
+     def __init__(self, max_workers: int = DEFAULT_MAX_WORKERS, chunk_size: int = DEFAULT_CHUNK_SIZE):
+diff --git a/src/chat/knowledge/ie_process.py b/src/chat/knowledge/ie_process.py
+index 4f7bb68a..1f084b27 100644
+--- a/src/chat/knowledge/ie_process.py
++++ b/src/chat/knowledge/ie_process.py
+@@ -126,17 +126,33 @@ def _rdf_triple_extract(llm_req: LLMRequest, paragraph: str, entities: list) ->
+         else:
+             # 如果找不到合适的列表，抛出异常
+             raise ValueError(f"RDF三元组提取结果格式错误，期望列表但得到: {type(rdf_triple_result)}")
+-    # 验证三元组格式
++    # 验证三元组格式：只丢弃不合格的三元组，保留其余合格的。
++    # 以前只要有一条不合格（模型偶尔会给出 4、5 个元素的"三元组"）就整段重试，
++    # 重试 3 次仍失败就整段放弃，已花费的 API 调用全部白费。
++    valid_triples = []
++    invalid_triples = []
+     for triple in rdf_triple_result:
++        if isinstance(triple, list):
++            # 模型偶尔把数字当成 JSON 数字输出（如 5250），转成字符串保留
++            triple = [str(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else x for x in triple]
+         if (
+-            not isinstance(triple, list)
+-            or len(triple) != 3
+-            or (triple[0] is None or triple[1] is None or triple[2] is None)
+-            or "" in triple
++            isinstance(triple, list)
++            and len(triple) == 3
++            and all(isinstance(x, str) and x != "" for x in triple)
+         ):
++            valid_triples.append(triple)
++        else:
++            invalid_triples.append(triple)
++
++    if invalid_triples:
++        if not valid_triples:
++            # 全部不合格，按原逻辑重试
+             raise ValueError("RDF提取结果格式错误")
++        logger.warning(
++            f"丢弃 {len(invalid_triples)} 条格式不合格的三元组，保留 {len(valid_triples)} 条：{invalid_triples[:3]}"
++        )
+ 
+-    return rdf_triple_result
++    return valid_triples
+ 
+ 
+ def info_extract_from_str(
+diff --git a/src/chat/knowledge/kg_manager.py b/src/chat/knowledge/kg_manager.py
+index ac86fa20..b0c53398 100644
+--- a/src/chat/knowledge/kg_manager.py
++++ b/src/chat/knowledge/kg_manager.py
+@@ -1,7 +1,8 @@
++import ast
+ import json
+ import os
+ import time
+-from typing import Dict, List, Tuple
++from typing import Dict, List, Optional, Tuple
+ 
+ import numpy as np
+ import pandas as pd
+@@ -36,6 +37,23 @@ def _get_kg_dir():
+     return str(kg_dir).replace("\\", "/")
+ 
+ 
++def parse_relation_str(relation: str) -> Optional[Tuple[str, str, str]]:
++    """把关系嵌入库中的字符串还原成三元组
++
++    关系是用 str(tuple(triple)) 存的，即 Python repr。repr 会转义全角空格（\\u3000）等
++    不可打印字符和反斜杠，含半角单引号时还会改用双引号包裹，所以不能用切片 + split 拆，
++    必须用 ast.literal_eval 精确还原，否则还原出的实体名和原文不一致，哈希对不上，
++    这些实体在检索时会被静默丢弃。
++    """
++    try:
++        triple = ast.literal_eval(relation)
++    except (ValueError, SyntaxError, MemoryError, RecursionError):
++        return None
++    if isinstance(triple, (tuple, list)) and len(triple) == 3 and all(isinstance(x, str) for x in triple):
++        return triple[0], triple[1], triple[2]
++    return None
++
++
+ # 延迟初始化，避免在模块加载时就访问可能未初始化的 local_storage
+ def get_kg_dir_str():
+     """获取KG目录字符串"""
+@@ -93,7 +111,7 @@ class KGManager:
+ 
+         # 加载实体计数
+         ent_cnt_df = pd.read_parquet(self.ent_cnt_data_path, engine="pyarrow")
+-        self.ent_appear_cnt = dict({row["hash_key"]: row["appear_cnt"] for _, row in ent_cnt_df.iterrows()})
++        self.ent_appear_cnt = dict(zip(ent_cnt_df["hash_key"].tolist(), ent_cnt_df["appear_cnt"].tolist(), strict=True))
+ 
+         # 加载KG
+         self.graph = di_graph.load_from_file(self.graph_data_path)
+@@ -153,7 +171,13 @@ class KGManager:
+         synonym_hash_set = set()
+         synonym_result = {}
+ 
+-        # rich 进度条
++        ent_store = embedding_manager.entities_embedding_store
++        top_k = global_config.lpmm_knowledge.rag_synonym_search_top_k
++        threshold = global_config.lpmm_knowledge.rag_synonym_threshold
++
++        # 只处理嵌入库里存在的实体；批量做向量检索（逐条检索非常慢）
++        query_hashes = [h for h in ent_hash_list if h in ent_store.store]
++        search_results: Dict[str, List[Tuple[str, float]]] = {}
+         total = len(ent_hash_list)
+         with Progress(
+             SpinnerColumn(),
+@@ -167,43 +191,39 @@ class KGManager:
+             TimeRemainingColumn(),
+             transient=False,
+         ) as progress:
+-            task = progress.add_task("同义词连接", total=total)
+-            for ent_hash in ent_hash_list:
+-                if ent_hash in synonym_hash_set:
+-                    progress.update(task, advance=1)
++            task = progress.add_task("同义词检索", total=total)
++            progress.update(task, advance=total - len(query_hashes))
++            batch_size = 512
++            for start in range(0, len(query_hashes), batch_size):
++                batch = query_hashes[start : start + batch_size]
++                batch_res = ent_store.search_top_k_batch([ent_store.store[h].embedding for h in batch], top_k)
++                search_results.update(zip(batch, batch_res, strict=True))
++                progress.update(task, advance=len(batch))
++
++        # 按原顺序处理检索结果（保持与逐条处理时相同的跳过逻辑）
++        for ent_hash in ent_hash_list:
++            if ent_hash in synonym_hash_set or ent_hash not in search_results:
++                continue
++            ent = ent_store.store[ent_hash]
++            res_ent = []  # Debug
++            for res_ent_hash, similarity in search_results[ent_hash]:
++                if res_ent_hash == ent_hash:
++                    # 避免自连接
+                     continue
+-                ent = embedding_manager.entities_embedding_store.store.get(ent_hash)
+-                if ent is None:
+-                    progress.update(task, advance=1)
++                if similarity < threshold:
++                    # 相似度阈值
+                     continue
+-                assert isinstance(ent, EmbeddingStoreItem)
+-                # 查询相似实体
+-                similar_ents = embedding_manager.entities_embedding_store.search_top_k(
+-                    ent.embedding, global_config.lpmm_knowledge.rag_synonym_search_top_k
+-                )
+-                res_ent = []  # Debug
+-                for res_ent_hash, similarity in similar_ents:
+-                    if res_ent_hash == ent_hash:
+-                        # 避免自连接
+-                        continue
+-                    if similarity < global_config.lpmm_knowledge.rag_synonym_threshold:
+-                        # 相似度阈值
+-                        continue
+-                    node_to_node[(res_ent_hash, ent_hash)] = similarity
+-                    node_to_node[(ent_hash, res_ent_hash)] = similarity
+-                    synonym_hash_set.add(res_ent_hash)
+-                    new_edge_cnt += 1
+-                    res_ent.append(
+-                        (
+-                            embedding_manager.entities_embedding_store.store[res_ent_hash].str,
+-                            similarity,
+-                        )
+-                    )  # Debug
+-                    synonym_result[ent.str] = res_ent
+-                progress.update(task, advance=1)
+-
++                node_to_node[(res_ent_hash, ent_hash)] = similarity
++                node_to_node[(ent_hash, res_ent_hash)] = similarity
++                synonym_hash_set.add(res_ent_hash)
++                new_edge_cnt += 1
++                res_ent.append((ent_store.store[res_ent_hash].str, similarity))  # Debug
++                synonym_result[ent.str] = res_ent
++
++        # 逐行 print 成千上万条结果会把控制台拖得很慢，详细结果只写 debug 日志
+         for k, v in synonym_result.items():
+-            print(f'"{k}"的相似实体为：{v}')
++            logger.debug(f'"{k}"的相似实体为：{v}')
++        logger.info(f"同义词连接完成：{len(synonym_result)} 个实体找到近义词，新增 {new_edge_cnt} 条连接")
+         return new_edge_cnt
+ 
+     def _update_graph(
+@@ -219,16 +239,16 @@ class KGManager:
+             - 若是已存在的边，则更新边的权重
+         2. 更新新节点的属性
+         """
+-        existed_nodes = self.graph.get_node_list()
+-        existed_edges = [str((edge[0], edge[1])) for edge in self.graph.get_edge_list()]
++        # 用 set 判断存在性：原先用 list，每条边都要线性扫描全图，图一大就是 O(N²) 级别的卡
++        existed_nodes = set(self.graph.get_node_list())
++        existed_edges = {(edge[0], edge[1]) for edge in self.graph.get_edge_list()}
+ 
+         now_time = time.time()
+ 
+         # 更新图结构
+         for src_tgt, weight in node_to_node.items():
+-            key = str(src_tgt)
+             # 检查边是否已存在
+-            if key not in existed_edges:
++            if (src_tgt[0], src_tgt[1]) not in existed_edges:
+                 # 新边
+                 self.graph.add_edge(
+                     di_graph.DiEdge(
+@@ -329,7 +349,7 @@ class KGManager:
+             embed_manager: EmbeddingManager对象
+         """
+         # 图中存在的节点总集
+-        existed_nodes = self.graph.get_node_list()
++        existed_nodes = set(self.graph.get_node_list())
+ 
+         # 准备PPR使用的数据
+         # 节点权重：实体
+@@ -346,7 +366,10 @@ class KGManager:
+             relation = embed_manager.relation_embedding_store.store.get(relation_hash).str
+             assert relation is not None  # 断言：relation不为空
+             # 关系三元组
+-            triple = relation[2:-2].split("', '")
++            triple = parse_relation_str(relation)
++            if triple is None:
++                logger.warning(f"无法解析关系三元组，跳过：{relation[:80]}")
++                continue
+             for ent in [(triple[0]), (triple[2])]:
+                 ent_hash = "entity" + "-" + get_sha256(ent)
+                 if ent_hash in existed_nodes:  # 该实体需在KG中存在
+@@ -362,8 +385,9 @@ class KGManager:
+             ent_mean_scores[ent_hash] = float(np.mean(scores))
+         del ent_sim_scores
+ 
+-        ent_weights_max = max(ent_weights.values())
+-        ent_weights_min = min(ent_weights.values())
++        # 检索到的关系里没有任何实体在图中时 ent_weights 为空，max() 会直接抛异常
++        ent_weights_max = max(ent_weights.values(), default=0.0)
++        ent_weights_min = min(ent_weights.values(), default=0.0)
+         if ent_weights_max == ent_weights_min:
+             # 只有一个相似度，则全赋值为1
+             for ent_hash in ent_weights.keys():
+@@ -380,11 +404,13 @@ class KGManager:
+         # 取平均相似度的top_k实体
+         top_k = global_config.lpmm_knowledge.qa_ent_filter_top_k
+         if len(ent_mean_scores) > top_k:
+-            # 从大到小排序，取后len - k个
+-            ent_mean_scores = {k: v for k, v in sorted(ent_mean_scores.items(), key=lambda item: item[1], reverse=True)}
+-            for ent_hash, _ in ent_mean_scores.items():
++            # 从大到小排序，淘汰排在 top_k 之后的 len - k 个实体
++            # （原实现遍历的是全部实体，导致实体权重被整个清空，PPR 只剩文段权重）
++            sorted_ents = sorted(ent_mean_scores.items(), key=lambda item: item[1], reverse=True)
++            for ent_hash, _ in sorted_ents[top_k:]:
+                 # 删除被淘汰的实体节点权重设置
+                 del ent_weights[ent_hash]
++            del sorted_ents
+         del top_k, ent_mean_scores
+ 
+         # 以下部分处理文段权重pg_weights
 diff --git a/src/llm_models/utils_model.py b/src/llm_models/utils_model.py
 index 1ed74e03..44acc825 100644
 --- a/src/llm_models/utils_model.py
@@ -205,3 +627,96 @@ index 1ed74e03..44acc825 100644
          client = client_registry.get_client_class_instance(api_provider, force_new=force_new_client)
          logger.debug(f"选择请求模型: {model_info.name}")
          total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
+diff --git a/scripts/lpmm_runtime_guard.py b/scripts/lpmm_runtime_guard.py
+new file mode 100644
+index 00000000..c363e725
+--- /dev/null
++++ b/scripts/lpmm_runtime_guard.py
+@@ -0,0 +1,87 @@
++"""LPMM 长任务运行保护（仅 Windows 生效，其它系统为空操作）
++
++解决长时间跑知识库提取/导入时的几个"莫名暂停/卡顿"问题：
++
++1. 屏幕关闭 / 无人操作后系统进入睡眠或现代待机（Modern Standby），进程和网络被挂起
++   -> SetThreadExecutionState 阻止系统睡眠；默认同时保持屏幕常亮（现代待机的笔记本
++      一旦熄屏就可能进入待机，只阻止睡眠不一定够）
++2. cmd 窗口的"快速编辑模式"：在窗口里点一下就会进入选择状态，程序输出被阻塞直到按回车
++   -> 关闭当前控制台的快速编辑模式（退出时恢复）
++3. 导入时 CPU 跑满导致整台电脑很卡
++   -> 把本进程优先级降为"低于正常"，前台程序优先，后台空闲算力照样用满
++
++可用环境变量调整：
++    LPMM_ALLOW_DISPLAY_OFF=1   允许熄屏（仍阻止睡眠）
++    LPMM_NORMAL_PRIORITY=1     不降低进程优先级
++    LPMM_KEEP_QUICK_EDIT=1     不关闭快速编辑模式
++"""
++
++import atexit
++import os
++
++ES_CONTINUOUS = 0x80000000
++ES_SYSTEM_REQUIRED = 0x00000001
++ES_DISPLAY_REQUIRED = 0x00000002
++
++ENABLE_QUICK_EDIT_MODE = 0x0040
++ENABLE_EXTENDED_FLAGS = 0x0080
++STD_INPUT_HANDLE = -10
++
++BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
++
++_applied = False
++
++
++def _env_flag(name: str) -> bool:
++    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "y")
++
++
++def apply_long_task_guard(logger=None) -> None:
++    """在长任务开始前调用一次（必须在主线程调用：执行状态是按线程生效的）"""
++    global _applied
++    if _applied or os.name != "nt":
++        return
++    _applied = True
++
++    import ctypes
++    from ctypes import wintypes
++
++    def _log(msg: str) -> None:
++        if logger is not None:
++            logger.info(msg)
++        else:
++            print(msg)
++
++    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++    kernel32.GetStdHandle.restype = wintypes.HANDLE
++    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
++    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
++    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
++    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
++    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
++
++    # 1. 阻止睡眠 / 熄屏
++    keep_display = not _env_flag("LPMM_ALLOW_DISPLAY_OFF")
++    flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if keep_display else 0)
++    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
++    kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
++    if kernel32.SetThreadExecutionState(flags):
++        atexit.register(kernel32.SetThreadExecutionState, ES_CONTINUOUS)
++        _log("已阻止系统睡眠" + ("并保持屏幕常亮" if keep_display else "（允许熄屏）") + "，任务结束后自动恢复")
++
++    # 2. 关闭控制台快速编辑模式
++    if not _env_flag("LPMM_KEEP_QUICK_EDIT"):
++        handle = kernel32.GetStdHandle(wintypes.DWORD(STD_INPUT_HANDLE & 0xFFFFFFFF))
++        mode = wintypes.DWORD()
++        if handle and kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
++            old_mode = mode.value
++            if old_mode & ENABLE_QUICK_EDIT_MODE:
++                new_mode = (old_mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS
++                if kernel32.SetConsoleMode(handle, new_mode):
++                    atexit.register(kernel32.SetConsoleMode, handle, old_mode)
++                    _log("已临时关闭控制台快速编辑模式（防止点击窗口导致程序暂停）")
++
++    # 3. 降低进程优先级
++    if not _env_flag("LPMM_NORMAL_PRIORITY"):
++        if kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
++            _log("已将本进程优先级调为“低于正常”，避免电脑整体卡顿")

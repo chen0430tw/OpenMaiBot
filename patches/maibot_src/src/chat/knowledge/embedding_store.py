@@ -465,23 +465,11 @@ class EmbeddingStore:
         logger.info("正在加载嵌入库...")
         logger.debug(f"正在从文件{self.embedding_file_path}中加载{self.namespace}嵌入库")
         data_frame = pd.read_parquet(self.embedding_file_path, engine="pyarrow")
-        total = len(data_frame)
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            MofNCompleteColumn(),
-            "•",
-            TimeElapsedColumn(),
-            "<",
-            TimeRemainingColumn(),
-            transient=False,
-        ) as progress:
-            task = progress.add_task("加载嵌入库", total=total)
-            for _, row in data_frame.iterrows():
-                self.store[row["hash"]] = EmbeddingStoreItem(row["hash"], row["embedding"], row["str"])
-                progress.update(task, advance=1)
+        # 直接按列遍历，比 iterrows + 每行刷新进度条快一个数量级
+        for item_hash, embedding, content in zip(
+            data_frame["hash"].tolist(), data_frame["embedding"].tolist(), data_frame["str"].tolist(), strict=True
+        ):
+            self.store[item_hash] = EmbeddingStoreItem(item_hash, embedding, content)
         logger.info(f"{self.namespace}嵌入库加载成功")
 
         try:
@@ -537,20 +525,27 @@ class EmbeddingStore:
             logger.warning("idx2hash尚未构建,返回None")
             return []
 
-        # L2归一化
-        faiss.normalize_L2(np.array([query], dtype=np.float32))
-        # 搜索
-        distances, indices = self.faiss_index.search(np.array([query]), k)
-        # 整理结果
-        indices = list(indices.flatten())
-        distances = list(distances.flatten())
-        result = [
-            (self.idx2hash[str(int(idx))], float(sim))
-            for (idx, sim) in zip(indices, distances, strict=False)
-            if idx in range(len(self.idx2hash))
-        ]
+        return self.search_top_k_batch([query], k)[0]
 
-        return result
+    def search_top_k_batch(self, queries: List[List[float]], k: int) -> List[List[Tuple[str, float]]]:
+        """批量搜索，每个查询返回最相似的k个项（余弦相似度），比逐条调用 search_top_k 快得多"""
+        if self.faiss_index is None or self.idx2hash is None or not queries:
+            return [[] for _ in queries]
+
+        query_array = np.array(queries, dtype=np.float32)
+        # L2归一化（原地修改 query_array，搜索时必须用同一个数组，否则相似度不是余弦值）
+        faiss.normalize_L2(query_array)
+        distances, indices = self.faiss_index.search(query_array, k)
+
+        n = len(self.idx2hash)
+        return [
+            [
+                (self.idx2hash[str(int(idx))], float(sim))
+                for idx, sim in zip(row_idx, row_sim, strict=False)
+                if 0 <= idx < n
+            ]
+            for row_idx, row_sim in zip(indices, distances, strict=False)
+        ]
 
 
 class EmbeddingManager:

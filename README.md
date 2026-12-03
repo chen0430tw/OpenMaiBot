@@ -2,7 +2,7 @@
 
 修复一下麦麦无法打开的问题。
 
-基于 [MaiBotOneKey](https://github.com/DrSmoothl/MaiBotOneKey) 一键包（附加脚本）整理，修复了一键包在迁移/解压后无法启动的问题，新增一个把 NapCat / Adapter / 麦麦收进同一个窗口管理的控制台，并修复了 [MaiBot](https://github.com/MaiM-with-u/MaiBot) LPMM 知识库在嵌入阶段的两个问题。
+基于 [MaiBotOneKey](https://github.com/DrSmoothl/MaiBotOneKey) 一键包（附加脚本）整理，修复了一键包在迁移/解压后无法启动的问题，新增一个把 NapCat / Adapter / 麦麦收进同一个窗口管理的控制台，并修复了 [MaiBot](https://github.com/MaiM-with-u/MaiBot) LPMM 知识库在嵌入、导入、检索阶段的若干问题（含运行卡顿、熄屏暂停、全角符号实体丢失）。
 
 > 本仓库只包含脚本与补丁，**不包含** QQ / NapCat / Python 运行时 / 麦麦本体等二进制与模块（被 `.gitignore` 排除的 `modules/`、`runtime/`），也不包含任何配置文件、密钥或聊天数据。
 
@@ -41,12 +41,12 @@ runtime\python31211\bin\python.exe -m pip install -r requirements.txt -r modules
 
 （`httpx` 是麦麦 WebUI API 需要但其 `requirements.txt` 未列出的依赖。）
 
-## 修复：LPMM 知识库嵌入阶段（MaiBot 补丁）
+## 修复：LPMM 知识库（MaiBot 补丁）
 
 补丁在 `patches/`，基于 MaiBot 提交 `734dcc53`：
 
 - `patches/maibot-lpmm-embedding-fix.patch`：可直接 `git apply`
-- `patches/maibot_src/src/...`：打好补丁的完整文件，可直接覆盖到 `modules/MaiBot/src/...`
+- `patches/maibot_src/...`：打好补丁的完整文件，可直接覆盖到 `modules/MaiBot/...`（含新增的 `scripts/lpmm_runtime_guard.py`）
 
 ```powershell
 cd modules\MaiBot
@@ -72,6 +72,37 @@ git apply ..\..\patches\maibot-lpmm-embedding-fix.patch
    → 启动最前面检查 `PORT` / `WEBUI_PORT`，被占用时明确提示并显示占用进程（有 psutil 时），以返回码 1 退出；同时保留 `SystemExit` 的返回码。
 
 验证（20 段样本 + 4 段新提取文本）：信息提取无 `Event loop is closed`；导入后三元组中 559 个实体全部入库、无「实体节点在嵌入库中不存在」警告；检索返回相关段落；注入一次失败后重试成功。
+
+### 学习流程卡顿 / 熄屏暂停 / 全角符号实体丢失
+
+5. **熄屏或点一下窗口，学习就暂停**（新增 `scripts/lpmm_runtime_guard.py`，信息提取与 OpenIE 导入开始时自动启用，结束后恢复）
+   熄屏后系统睡眠或进入现代待机，进程和网络被挂起；cmd 的「快速编辑模式」下点一下窗口，输出被阻塞直到按回车。
+   → 运行期间阻止睡眠并保持屏幕常亮，临时关闭快速编辑模式；进程优先级降为「低于正常」，CPU 跑满时整机不再卡顿。
+   可用环境变量关闭：`LPMM_ALLOW_DISPLAY_OFF=1`（允许熄屏）、`LPMM_NORMAL_PRIORITY=1`、`LPMM_KEEP_QUICK_EDIT=1`。
+
+6. **导入越往后越慢**（`src/chat/knowledge/kg_manager.py`、`embedding_store.py`）
+   - 更新图时用 list 判断边/节点是否存在，每条边都线性扫描全图，复杂度 O(N²) → 改用 set。
+   - 同义词连接逐个实体做向量检索、并逐行 `print` 全部结果 → 批量检索（300 次查询 0.40s → 0.011s），详细结果改写 debug 日志。
+   - 嵌入库与实体计数用 `iterrows` 逐行加载并逐行刷新进度条 → 按列一次读入。
+   - 信息提取每段打印完整原文 → 只打印前 40 字。
+
+7. **全角空格等字符的实体在检索时被静默丢弃**（`kg_manager.py`）
+   关系以 `str(tuple)`（Python repr）存储，检索时却用 `relation[2:-2].split("', '")` 拆回三元组。repr 会转义全角空格（`　`）、反斜杠，含半角单引号时改用双引号包裹，拆出的实体名与原文不一致、哈希对不上；引号还会导致拆出的段数不对而抛 `IndexError`。
+   → 用 `ast.literal_eval` 精确还原。实测 35046 条关系：修复前 15 条无法解析、734 条找不到实体，修复后均为 0。存储格式不变，无需重新导入。
+
+8. **问答时实体权重被整个清空**（`kg_manager.py` `kg_search`）
+   「取平均相似度前 `qa_ent_filter_top_k` 个实体」的循环遍历的是全部实体，实体数超过 top_k 时全部被删，PPR 只剩文段权重。
+   → 只淘汰排在 top_k 之后的实体；检索到的关系里没有任何图内实体时不再因 `max()` 空序列报错。
+
+9. **一条三元组不合格就整段放弃**（`src/chat/knowledge/ie_process.py`）
+   模型偶尔输出 4、5 个元素的「三元组」，原逻辑整段重试 3 次后放弃，已花的 API 费用白费。
+   → 只丢弃不合格的三元组，保留其余；数字元素转为字符串保留；全部不合格时才重试。用日志中 7796 条真实回复回放：原先判为格式错误的 203 条全部可用，保留 3273 条三元组、丢弃 348 条。
+
+10. **其他**
+    - `scripts/raw_data_preprocessor.py`：边遍历边往同一列表追加，返回的文本数是 hash 数的两倍，有重复段落时文本与 hash 错位。
+    - `scripts/info_extraction.py`：缓存文件保存失败时在工作线程里 `sys.exit(0)`，丢掉已提取（已付费）的结果。
+    - `scripts/import_openie.py`：「是否删除非法文段」提示给 `logger.info` 传了 `end=` 参数。
+    - `EmbeddingStore.search_top_k`：查询向量的 L2 归一化作用在临时数组上没生效，相似度不是余弦值（嵌入模型本身输出单位向量时无影响）。
 
 ## 已知问题
 
